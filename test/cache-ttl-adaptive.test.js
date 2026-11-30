@@ -231,30 +231,82 @@ test('cacheTtlStatus tracks adaptive-on since, prior-list, off transitions, and 
   ]);
 });
 
-test('replayUsageLog populates cacheTtlStatus immediately with transition timestamp', () => {
-  const rule = ruleFile();
+test('replayUsageLog populates cacheTtlStatus from recorded ledger decisions without altering live priors', () => {
+  const rule = ruleFile({ sessions: ['ses_parent_list'] });
   const log = join(dir, 'usage-status.jsonl');
   writeFileSync(log, '');
+  // Session 20261130_9 got prior-none on first two rows, then adaptive-on from i=2 onward.
   for (let i = 0; i < 4; i++) {
     const ts = T0 + i * 30 * MIN;
     appendFileSync(log, usageLogLine({
       account: 'a',
       model: 'm',
-      sessionKey: { session: '20261130_9', reqStartMs: ts, ttlReason: 'prior-none' },
+      sessionKey: {
+        session: '20261130_9',
+        reqStartMs: ts,
+        ttl: i >= 2 ? '1h' : null,
+        ttlReason: i >= 2 ? 'adaptive-on' : 'prior-none',
+      },
       usage: usage(100000),
+      now: ts,
+    }) + '\n');
+  }
+  // Subagent of a listed parent with 4 ledger rows inside the hysteresis band:
+  // replay must stay observe-only on `adaptive` so live ttlDecision still sees
+  // the parent prior instead of locking adaptive-off.
+  for (let i = 0; i < 4; i++) {
+    const ts = T0 + i * 30 * MIN;
+    appendFileSync(log, usageLogLine({
+      account: 'a',
+      model: 'm',
+      sessionKey: {
+        session: 'ses_child_of_list',
+        parent: 'ses_parent_list',
+        reqStartMs: ts,
+        ttl: '1h',
+        ttlReason: 'prior-list',
+      },
+      usage: usage(50000),
       now: ts,
     }) + '\n');
   }
   const now = T0 + 4 * 30 * MIN;
   replayUsageLog(log, rule, now);
+
   const st = cacheTtlStatus(rule, () => now);
-  assert.equal(st.sessionsOn, 1);
-  assert.equal(st.sessions[0].sessionId, '20261130_9');
-  assert.equal(st.sessions[0].ttl, '1h');
-  assert.equal(st.sessions[0].reason, 'adaptive-on');
-  // First line isn't scored; events at i=1,2,3 reach minEvents=3 at i=3 (T0 + 90m).
-  assert.equal(st.sessions[0].since, new Date(T0 + 3 * 30 * MIN).toISOString());
-  assert.equal(st.sessions[0].lastSeenMs, T0 + 3 * 30 * MIN);
+  const s9 = st.sessions.find(s => s.sessionId === '20261130_9');
+  assert.deepEqual(s9, {
+    sessionId: '20261130_9',
+    ttl: '1h',
+    since: new Date(T0 + 2 * 30 * MIN).toISOString(),
+    reason: 'adaptive-on',
+    lastSeenMs: T0 + 3 * 30 * MIN,
+  });
+
+  // Live decision for the child of a listed parent still gets 1h (not locked off by replay).
+  assert.deepEqual(
+    ttlDecision({ 'x-session-id': 'ses_child_of_list', 'x-parent-session-id': 'ses_parent_list' }, rule, () => now),
+    { ttl: '1h', reason: 'adaptive-on' },
+  );
+});
+
+test('cacheTtlStatus includes adaptive-parent-on subagents', () => {
+  const rule = ruleFile();
+  const t = feed(rule, 'ses_p', [30, 30, 30]);
+  assert.deepEqual(ttlDecision({ 'x-session-id': 'ses_p' }, rule, () => t), { ttl: '1h', reason: 'adaptive-on' });
+  assert.deepEqual(
+    ttlDecision({ 'x-session-id': 'ses_c', 'x-parent-session-id': 'ses_p' }, rule, () => t + MIN),
+    { ttl: '1h', reason: 'adaptive-parent-on' },
+  );
+  const st = cacheTtlStatus(rule, () => t + MIN);
+  const child = st.sessions.find(s => s.sessionId === 'ses_c');
+  assert.deepEqual(child, {
+    sessionId: 'ses_c',
+    ttl: '1h',
+    since: new Date(t + MIN).toISOString(),
+    reason: 'adaptive-parent-on',
+    lastSeenMs: t + MIN,
+  });
 });
 
 test('GET /teamclaude/cache-ttl and GET /teamclaude/status expose cacheTtl', async () => {

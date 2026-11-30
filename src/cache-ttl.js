@@ -58,10 +58,18 @@
 
 import { statSync, readFileSync, appendFileSync, openSync, fstatSync, readSync, closeSync } from 'node:fs';
 
+/**
+ * @typedef {{ minEvents: number, minMidGaps: number, onAbove: number, offBelow: number, windowMs: number, replay: boolean }} AdaptiveConfig
+ * @typedef {{ ttl: string | null, sessions: Set<string>, names: RegExp[], gooseSessionsDb: string | null, adaptive: AdaptiveConfig | null }} TtlRule
+ * @typedef {{ ttl: string | null, reason: string | null, ts: number, since: number | null }} AppliedEntry
+ */
+
 const VALID_TTLS = new Set(['5m', '1h']);
+/** @returns {TtlRule} */
 const EMPTY = () => ({ ttl: null, sessions: new Set(), names: [], gooseSessionsDb: null, adaptive: null });
 const ADAPTIVE_DEFAULTS = { minEvents: 6, minMidGaps: 2, onAbove: 100000, offBelow: -50000, windowHours: 24, replay: true };
 
+/** @returns {AdaptiveConfig | null} */
 function parseAdaptive(a) {
   if (!a || typeof a !== 'object' || a.enabled !== true) return null;
   const num = (k) => (Number.isFinite(a[k]) ? a[k] : ADAPTIVE_DEFAULTS[k]);
@@ -173,9 +181,36 @@ function staticMatch(rule, session, parent, now) {
 const MAX_SESSIONS = 5000;
 const MAX_EVENTS = 2000; // per session; a busy session's oldest events go first
 let adaptive = new Map(); // session -> { models: Map<model,{ts,ctx}>, events: [{ts,net}], on: bool|null, lastTs }
+/** @type {Map<string, AppliedEntry>} */
+let applied = new Map(); // session -> last applied decision (ground truth for status readout)
 let replayed = false;
 
-export function _resetAdaptive() { adaptive = new Map(); replayed = false; }
+export function _resetAdaptive() { adaptive = new Map(); applied = new Map(); replayed = false; }
+
+/**
+ * @param {string | null | undefined} session
+ * @param {string | null | undefined} ttl
+ * @param {string | null | undefined} reason
+ * @param {number} nowMs
+ * @param {number} windowMs
+ */
+function recordApplied(session, ttl, reason, nowMs, windowMs) {
+  if (!session) return;
+  const prev = applied.get(session);
+  if (prev && nowMs < prev.ts) return;
+  if (!prev && applied.size >= MAX_SESSIONS) {
+    const cutoff = nowMs - windowMs;
+    for (const [k, v] of applied) if (v.ts < cutoff) applied.delete(k);
+    if (applied.size >= MAX_SESSIONS) {
+      const oldest = applied.keys().next().value;
+      if (oldest !== undefined) applied.delete(oldest);
+    }
+  }
+  const nextTtl = typeof ttl === 'string' && ttl ? ttl : null;
+  const nextReason = typeof reason === 'string' && reason ? reason : null;
+  const since = nextTtl ? (prev && prev.ttl === nextTtl ? prev.since : nowMs) : null;
+  applied.set(session, { ttl: nextTtl, reason: nextReason, ts: nowMs, since });
+}
 
 // Sizes are cached-prompt tokens; `prevCtx` null means the session's first request.
 export function scoreGap({ gapMs, prevCtx, ctx }) {
@@ -208,7 +243,7 @@ function observe(cfg, session, model, usage, nowMs, scoreFirst = true) {
       for (const [k, v] of adaptive) if (v.lastTs < cutoff) adaptive.delete(k);
       if (adaptive.size >= MAX_SESSIONS) adaptive.delete(adaptive.keys().next().value);
     }
-    st = { models: new Map(), events: [], on: null, onSince: null, lastTs: nowMs };
+    st = { models: new Map(), events: [], on: null, lastTs: nowMs };
     adaptive.set(session, st);
   }
   const key = model || '';
@@ -230,23 +265,18 @@ export function observeUsage({ session, model, usage, now = Date.now() }, rule =
 
 // The session's adaptive state after this decision: true/false, or null when it
 // has too little evidence.
-function decide(cfg, session, priorOn, nowMs, { silent = false } = {}) {
+function decide(cfg, session, priorOn, nowMs) {
   const st = session && adaptive.get(session);
   if (!st) return null;
   prune(st, nowMs - cfg.windowMs);
-  if (!st.events.length) {
-    st.on = null; // nothing left to go on
-    st.onSince = null;
-  }
+  if (!st.events.length) st.on = null; // nothing left to go on
   if (st.on === null && st.events.length < cfg.minEvents) return null;
   if (st.events.length >= cfg.minEvents) {
     const sum = st.events.reduce((a, e) => a + e.net, 0);
     const mids = st.events.reduce((a, e) => a + (e.mid ? 1 : 0), 0);
     const was = st.on === null ? priorOn : st.on;
     const next = sum >= cfg.onAbove && mids >= cfg.minMidGaps ? true : sum <= cfg.offBelow ? false : was;
-    if (next && st.on !== true) st.onSince = nowMs;
-    else if (!next) st.onSince = null;
-    if (!silent && st.on !== null && next !== st.on) console.log(`[cache-ttl] adaptive ${session} ${st.on ? 'on' : 'off'} -> ${next ? 'on' : 'off'} (window net ${Math.round(sum)} over ${st.events.length} requests)`);
+    if (st.on !== null && next !== st.on) console.log(`[cache-ttl] adaptive ${session} ${st.on ? 'on' : 'off'} -> ${next ? 'on' : 'off'} (window net ${Math.round(sum)} over ${st.events.length} requests)`);
     st.on = next;
   }
   return st.on;
@@ -300,85 +330,64 @@ export function replayUsageLog(path, rule = loadTtlRule(), now = Date.now(), max
   rows.sort((a, b) => a.t - b.t);
   for (const { t, r } of rows) {
     observe(cfg, r.session, r.model, { cache_read_input_tokens: r.cache_read, cache_creation_input_tokens: r.cache_write }, t, false);
-    decide(cfg, r.session, rule.sessions.has(r.session), t, { silent: true });
-  }
-  for (const sid of adaptive.keys()) {
-    decide(cfg, sid, rule.sessions.has(sid), now, { silent: true });
+    recordApplied(r.session, r.ttl, r.ttl_reason, t, cfg.windowMs);
   }
   return rows.length;
 }
 
 // Read-only snapshot of sessions currently granted a non-default cache TTL.
-// Used by GET /teamclaude/status and GET /teamclaude/cache-ttl so downstream
-// callers (cfp, stall-watch) can see which sessions the rule has on 1h.
+// Reports the actual decisions applied by `ttlDecision` (or replayed from the
+// usage ledger), plus static-list entries that have not yet been observed or
+// turned off, so downstream callers (cfp, stall-watch) see one source of truth
+// covering adaptive, parent-inherited, name-rule, and list matches.
 export function cacheTtlStatus(rule = loadTtlRule(), now = Date.now) {
   if (!rule.ttl) {
     return { enabled: false, ttl: null, adaptive: false, trackedSessions: 0, sessionsOn: 0, sessions: [] };
   }
   const nowMs = now();
   const cfg = rule.adaptive;
-  if (cfg) {
-    if (!replayed) {
-      replayed = true;
-      if (cfg.replay) { try { replayUsageLog(process.env.TEAMCLAUDE_USAGE_LOG, rule, nowMs); } catch { /* ignore */ } }
+  if (cfg && !replayed) {
+    replayed = true;
+    if (cfg.replay) { try { replayUsageLog(process.env.TEAMCLAUDE_USAGE_LOG, rule, nowMs); } catch { /* ignore */ } }
+  }
+  const windowMs = cfg ? cfg.windowMs : ADAPTIVE_DEFAULTS.windowHours * 3600_000;
+  const cutoff = nowMs - windowMs;
+  const sessions = [];
+  const seen = new Set();
+  for (const [sessionId, entry] of applied.entries()) {
+    if (entry.ts < cutoff) {
+      applied.delete(sessionId);
+      continue;
     }
-    const cutoff = nowMs - cfg.windowMs;
-    const sessions = [];
-    const seen = new Set();
-    for (const [sessionId, st] of adaptive.entries()) {
-      prune(st, cutoff);
-      if (!st.events.length) {
-        st.on = null;
-        st.onSince = null;
-      }
-      if (st.lastTs >= cutoff && st.on === true) {
-        seen.add(sessionId);
-        sessions.push({
-          sessionId,
-          ttl: rule.ttl,
-          since: st.onSince != null ? new Date(st.onSince).toISOString() : null,
-          reason: 'adaptive-on',
-          lastSeenMs: st.lastTs,
-        });
-      }
-    }
-    for (const sid of rule.sessions) {
-      if (seen.has(sid)) continue;
-      const st = adaptive.get(sid);
-      if (st && st.on === false) continue;
+    seen.add(sessionId);
+    if (entry.ttl) {
       sessions.push({
-        sessionId: sid,
-        ttl: rule.ttl,
-        since: null,
-        reason: 'prior-list',
-        lastSeenMs: st && st.lastTs >= cutoff ? st.lastTs : null,
+        sessionId,
+        ttl: entry.ttl,
+        since: entry.since != null ? new Date(entry.since).toISOString() : null,
+        reason: entry.reason ?? 'adaptive-on',
+        lastSeenMs: entry.ts,
       });
     }
-    sessions.sort((a, b) => a.sessionId.localeCompare(b.sessionId));
-    return {
-      enabled: true,
-      ttl: rule.ttl,
-      adaptive: true,
-      trackedSessions: adaptive.size,
-      sessionsOn: sessions.length,
-      sessions,
-    };
   }
-  const sessions = [...rule.sessions]
-    .sort((a, b) => a.localeCompare(b))
-    .map((sessionId) => ({
-      sessionId,
+  const staticReason = cfg ? 'prior-list' : 'list';
+  for (const sid of rule.sessions) {
+    if (seen.has(sid)) continue;
+    sessions.push({
+      sessionId: sid,
       ttl: rule.ttl,
       since: null,
-      reason: 'list',
+      reason: staticReason,
       lastSeenMs: null,
-    }));
-  const enabled = rule.sessions.size > 0 || (rule.names.length > 0 && Boolean(rule.gooseSessionsDb));
+    });
+  }
+  sessions.sort((a, b) => a.sessionId.localeCompare(b.sessionId));
+  const enabled = Boolean(cfg) || rule.sessions.size > 0 || (rule.names.length > 0 && Boolean(rule.gooseSessionsDb));
   return {
     enabled,
     ttl: rule.ttl,
-    adaptive: false,
-    trackedSessions: 0,
+    adaptive: Boolean(cfg),
+    trackedSessions: cfg ? adaptive.size : 0,
     sessionsOn: sessions.length,
     sessions,
   };
@@ -392,21 +401,27 @@ export function ttlDecision(headers, rule = loadTtlRule(), now = Date.now) {
   if (!rule.ttl) return { ttl: null, reason: null };
   const { session, parent } = sessionHeaders(headers);
   const cfg = rule.adaptive;
+  const nowMs = now();
+  const windowMs = cfg ? cfg.windowMs : ADAPTIVE_DEFAULTS.windowHours * 3600_000;
+  /** @param {string | null} ttl @param {string | null} reason */
+  const finish = (ttl, reason) => {
+    recordApplied(session, ttl, reason, nowMs, windowMs);
+    return { ttl, reason };
+  };
   if (!cfg) {
     const m = staticMatch(rule, session, parent, now);
-    return { ttl: m ? rule.ttl : null, reason: m };
+    return finish(m ? rule.ttl : null, m);
   }
-  const nowMs = now();
   if (!replayed) {
     replayed = true;
     if (cfg.replay) { try { replayUsageLog(process.env.TEAMCLAUDE_USAGE_LOG, rule, nowMs); } catch { /* ignore */ } }
   }
   const m = staticMatch(rule, session, parent, now);
   const own = decide(cfg, session, !!m, nowMs);
-  if (own !== null) return { ttl: own ? rule.ttl : null, reason: own ? 'adaptive-on' : 'adaptive-off' };
+  if (own !== null) return finish(own ? rule.ttl : null, own ? 'adaptive-on' : 'adaptive-off');
   const fromParent = parent ? decide(cfg, parent, !!staticMatch(rule, parent, null, now), nowMs) : null;
-  if (fromParent !== null) return { ttl: fromParent ? rule.ttl : null, reason: fromParent ? 'adaptive-parent-on' : 'adaptive-parent-off' };
-  return { ttl: m ? rule.ttl : null, reason: m ? `prior-${m}` : 'prior-none' };
+  if (fromParent !== null) return finish(fromParent ? rule.ttl : null, fromParent ? 'adaptive-parent-on' : 'adaptive-parent-off');
+  return finish(m ? rule.ttl : null, m ? `prior-${m}` : 'prior-none');
 }
 
 // The TTL to apply to this request, or null.
