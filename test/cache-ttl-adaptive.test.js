@@ -5,8 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   loadTtlRule, ttlDecision, ttlForRequest, observeUsage, scoreGap, replayUsageLog,
-  usageLogLine, _resetAdaptive,
+  usageLogLine, cacheTtlStatus, _resetAdaptive,
 } from '../src/cache-ttl.js';
+import { AccountManager } from '../src/account-manager.js';
+import { createProxyServer } from '../src/server.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'tc-ttl-adapt-'));
 let n = 0;
@@ -160,4 +162,129 @@ test('replay prefers req_ts and does not score a replayed first line', () => {
   writeFileSync(log, line(T0 + 2 * MIN, T0) + '\n' + line(T0 + 6 * MIN, T0 + 10 * MIN) + '\n');
   assert.equal(replayUsageLog(log, rule, T0 + 20 * MIN), 2);
   assert.deepEqual(ttlDecision({ 'x-session-id': 'ses_q' }, rule, () => T0 + 20 * MIN), { ttl: '1h', reason: 'adaptive-on' });
+});
+
+test('cacheTtlStatus reports disabled when no rule is configured', () => {
+  const st = cacheTtlStatus(loadTtlRule(join(dir, 'nonexistent.json')), () => T0);
+  assert.deepEqual(st, {
+    enabled: false,
+    ttl: null,
+    adaptive: false,
+    trackedSessions: 0,
+    sessionsOn: 0,
+    sessions: [],
+  });
+});
+
+test('cacheTtlStatus reports static list entries when adaptive is off', () => {
+  const f = join(dir, 'static-status.json');
+  writeFileSync(f, JSON.stringify({ ttl: '1h', sessions: ['ses_z', '20261130_1'] }));
+  const st = cacheTtlStatus(loadTtlRule(f), () => T0);
+  assert.deepEqual(st, {
+    enabled: true,
+    ttl: '1h',
+    adaptive: false,
+    trackedSessions: 0,
+    sessionsOn: 2,
+    sessions: [
+      { sessionId: '20261130_1', ttl: '1h', since: null, reason: 'list', lastSeenMs: null },
+      { sessionId: 'ses_z', ttl: '1h', since: null, reason: 'list', lastSeenMs: null },
+    ],
+  });
+});
+
+test('cacheTtlStatus tracks adaptive-on since, prior-list, off transitions, and window expiry', () => {
+  const rule = ruleFile({ sessions: ['ses_prior', 'ses_turned_off'] });
+  const t1 = feed(rule, '20261130_5', [30, 30, 30]);
+  assert.equal(ttlForRequest({ 'x-session-id': '20261130_5' }, rule, () => t1), '1h');
+  const t2 = feed(rule, 'ses_turned_off', [120, 120, 120, 120], { start: t1 });
+  assert.equal(ttlForRequest({ 'x-session-id': 'ses_turned_off' }, rule, () => t2), null);
+
+  const st = cacheTtlStatus(rule, () => t2);
+  assert.equal(st.enabled, true);
+  assert.equal(st.adaptive, true);
+  assert.equal(st.trackedSessions, 2);
+  assert.equal(st.sessionsOn, 2);
+  assert.deepEqual(st.sessions, [
+    {
+      sessionId: '20261130_5',
+      ttl: '1h',
+      since: new Date(t1).toISOString(),
+      reason: 'adaptive-on',
+      lastSeenMs: t1,
+    },
+    {
+      sessionId: 'ses_prior',
+      ttl: '1h',
+      since: null,
+      reason: 'prior-list',
+      lastSeenMs: null,
+    },
+  ]);
+
+  // After the window expires, the adaptive session drops off; listed sessions return to prior-list.
+  const expired = t2 + 25 * 60 * MIN;
+  const stExpired = cacheTtlStatus(rule, () => expired);
+  assert.deepEqual(stExpired.sessions, [
+    { sessionId: 'ses_prior', ttl: '1h', since: null, reason: 'prior-list', lastSeenMs: null },
+    { sessionId: 'ses_turned_off', ttl: '1h', since: null, reason: 'prior-list', lastSeenMs: null },
+  ]);
+});
+
+test('replayUsageLog populates cacheTtlStatus immediately with transition timestamp', () => {
+  const rule = ruleFile();
+  const log = join(dir, 'usage-status.jsonl');
+  writeFileSync(log, '');
+  for (let i = 0; i < 4; i++) {
+    const ts = T0 + i * 30 * MIN;
+    appendFileSync(log, usageLogLine({
+      account: 'a',
+      model: 'm',
+      sessionKey: { session: '20261130_9', reqStartMs: ts, ttlReason: 'prior-none' },
+      usage: usage(100000),
+      now: ts,
+    }) + '\n');
+  }
+  const now = T0 + 4 * 30 * MIN;
+  replayUsageLog(log, rule, now);
+  const st = cacheTtlStatus(rule, () => now);
+  assert.equal(st.sessionsOn, 1);
+  assert.equal(st.sessions[0].sessionId, '20261130_9');
+  assert.equal(st.sessions[0].ttl, '1h');
+  assert.equal(st.sessions[0].reason, 'adaptive-on');
+  // First line isn't scored; events at i=1,2,3 reach minEvents=3 at i=3 (T0 + 90m).
+  assert.equal(st.sessions[0].since, new Date(T0 + 3 * 30 * MIN).toISOString());
+  assert.equal(st.sessions[0].lastSeenMs, T0 + 3 * 30 * MIN);
+});
+
+test('GET /teamclaude/cache-ttl and GET /teamclaude/status expose cacheTtl', async () => {
+  const f = join(dir, 'http-rule.json');
+  writeFileSync(f, JSON.stringify({
+    ttl: '1h',
+    sessions: ['ses_http'],
+    adaptive: { enabled: true, minEvents: 3, onAbove: 100000, offBelow: -50000, windowHours: 24, replay: false },
+  }));
+  const prevFile = process.env.TEAMCLAUDE_CACHE_TTL_FILE;
+  process.env.TEAMCLAUDE_CACHE_TTL_FILE = f;
+  const am = new AccountManager([{ name: 'a', type: 'apikey', apiKey: 'k' }], 0.98);
+  const proxy = createProxyServer(am, { proxy: { apiKey: 'tc-test' }, upstream: 'https://api.anthropic.com' }, {});
+  const port = await new Promise(resolve => proxy.listen(0, '127.0.0.1', () => resolve(proxy.address().port)));
+  try {
+    const r1 = await fetch(`http://127.0.0.1:${port}/teamclaude/cache-ttl`);
+    assert.equal(r1.status, 200);
+    const b1 = await r1.json();
+    assert.equal(b1.enabled, true);
+    assert.equal(b1.sessionsOn, 1);
+    assert.equal(b1.sessions[0].sessionId, 'ses_http');
+    assert.equal(b1.sessions[0].reason, 'prior-list');
+
+    const r2 = await fetch(`http://127.0.0.1:${port}/teamclaude/status`);
+    assert.equal(r2.status, 200);
+    const b2 = await r2.json();
+    assert.deepEqual(b2.cacheTtl, b1);
+  } finally {
+    proxy.close();
+    if (prevFile === undefined) delete process.env.TEAMCLAUDE_CACHE_TTL_FILE;
+    else process.env.TEAMCLAUDE_CACHE_TTL_FILE = prevFile;
+  }
 });

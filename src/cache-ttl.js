@@ -208,7 +208,7 @@ function observe(cfg, session, model, usage, nowMs, scoreFirst = true) {
       for (const [k, v] of adaptive) if (v.lastTs < cutoff) adaptive.delete(k);
       if (adaptive.size >= MAX_SESSIONS) adaptive.delete(adaptive.keys().next().value);
     }
-    st = { models: new Map(), events: [], on: null, lastTs: nowMs };
+    st = { models: new Map(), events: [], on: null, onSince: null, lastTs: nowMs };
     adaptive.set(session, st);
   }
   const key = model || '';
@@ -230,18 +230,23 @@ export function observeUsage({ session, model, usage, now = Date.now() }, rule =
 
 // The session's adaptive state after this decision: true/false, or null when it
 // has too little evidence.
-function decide(cfg, session, priorOn, nowMs) {
+function decide(cfg, session, priorOn, nowMs, { silent = false } = {}) {
   const st = session && adaptive.get(session);
   if (!st) return null;
   prune(st, nowMs - cfg.windowMs);
-  if (!st.events.length) st.on = null; // nothing left to go on
+  if (!st.events.length) {
+    st.on = null; // nothing left to go on
+    st.onSince = null;
+  }
   if (st.on === null && st.events.length < cfg.minEvents) return null;
   if (st.events.length >= cfg.minEvents) {
     const sum = st.events.reduce((a, e) => a + e.net, 0);
     const mids = st.events.reduce((a, e) => a + (e.mid ? 1 : 0), 0);
     const was = st.on === null ? priorOn : st.on;
     const next = sum >= cfg.onAbove && mids >= cfg.minMidGaps ? true : sum <= cfg.offBelow ? false : was;
-    if (st.on !== null && next !== st.on) console.log(`[cache-ttl] adaptive ${session} ${st.on ? 'on' : 'off'} -> ${next ? 'on' : 'off'} (window net ${Math.round(sum)} over ${st.events.length} requests)`);
+    if (next && st.on !== true) st.onSince = nowMs;
+    else if (!next) st.onSince = null;
+    if (!silent && st.on !== null && next !== st.on) console.log(`[cache-ttl] adaptive ${session} ${st.on ? 'on' : 'off'} -> ${next ? 'on' : 'off'} (window net ${Math.round(sum)} over ${st.events.length} requests)`);
     st.on = next;
   }
   return st.on;
@@ -295,8 +300,88 @@ export function replayUsageLog(path, rule = loadTtlRule(), now = Date.now(), max
   rows.sort((a, b) => a.t - b.t);
   for (const { t, r } of rows) {
     observe(cfg, r.session, r.model, { cache_read_input_tokens: r.cache_read, cache_creation_input_tokens: r.cache_write }, t, false);
+    decide(cfg, r.session, rule.sessions.has(r.session), t, { silent: true });
+  }
+  for (const sid of adaptive.keys()) {
+    decide(cfg, sid, rule.sessions.has(sid), now, { silent: true });
   }
   return rows.length;
+}
+
+// Read-only snapshot of sessions currently granted a non-default cache TTL.
+// Used by GET /teamclaude/status and GET /teamclaude/cache-ttl so downstream
+// callers (cfp, stall-watch) can see which sessions the rule has on 1h.
+export function cacheTtlStatus(rule = loadTtlRule(), now = Date.now) {
+  if (!rule.ttl) {
+    return { enabled: false, ttl: null, adaptive: false, trackedSessions: 0, sessionsOn: 0, sessions: [] };
+  }
+  const nowMs = now();
+  const cfg = rule.adaptive;
+  if (cfg) {
+    if (!replayed) {
+      replayed = true;
+      if (cfg.replay) { try { replayUsageLog(process.env.TEAMCLAUDE_USAGE_LOG, rule, nowMs); } catch { /* ignore */ } }
+    }
+    const cutoff = nowMs - cfg.windowMs;
+    const sessions = [];
+    const seen = new Set();
+    for (const [sessionId, st] of adaptive.entries()) {
+      prune(st, cutoff);
+      if (!st.events.length) {
+        st.on = null;
+        st.onSince = null;
+      }
+      if (st.lastTs >= cutoff && st.on === true) {
+        seen.add(sessionId);
+        sessions.push({
+          sessionId,
+          ttl: rule.ttl,
+          since: st.onSince != null ? new Date(st.onSince).toISOString() : null,
+          reason: 'adaptive-on',
+          lastSeenMs: st.lastTs,
+        });
+      }
+    }
+    for (const sid of rule.sessions) {
+      if (seen.has(sid)) continue;
+      const st = adaptive.get(sid);
+      if (st && st.on === false) continue;
+      sessions.push({
+        sessionId: sid,
+        ttl: rule.ttl,
+        since: null,
+        reason: 'prior-list',
+        lastSeenMs: st && st.lastTs >= cutoff ? st.lastTs : null,
+      });
+    }
+    sessions.sort((a, b) => a.sessionId.localeCompare(b.sessionId));
+    return {
+      enabled: true,
+      ttl: rule.ttl,
+      adaptive: true,
+      trackedSessions: adaptive.size,
+      sessionsOn: sessions.length,
+      sessions,
+    };
+  }
+  const sessions = [...rule.sessions]
+    .sort((a, b) => a.localeCompare(b))
+    .map((sessionId) => ({
+      sessionId,
+      ttl: rule.ttl,
+      since: null,
+      reason: 'list',
+      lastSeenMs: null,
+    }));
+  const enabled = rule.sessions.size > 0 || (rule.names.length > 0 && Boolean(rule.gooseSessionsDb));
+  return {
+    enabled,
+    ttl: rule.ttl,
+    adaptive: false,
+    trackedSessions: 0,
+    sessionsOn: sessions.length,
+    sessions,
+  };
 }
 
 // The TTL to apply to this request and why: { ttl, reason }. `reason` is
