@@ -6,7 +6,7 @@ import { readdir, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ensureCerts, createConnectHandler, mitmHosts } from './mitm.js';
 import { patchAccountUuid } from './account-uuid-rewrite.js';
-import { ttlDecision, applyCacheTtl, sessionHeaders } from './cache-ttl.js';
+import { ttlDecision, applyCacheTtl, sessionHeaders, cacheTtlStatus } from './cache-ttl.js';
 import { sanitizeToolPairs } from './tool-pair-sanitize.js';
 import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-control-sanitize.js';
 import { parseRequestModel, parseAdvisorModel } from './account-manager.js';
@@ -460,7 +460,14 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         res.writeHead(200, { 'Content-Type': 'application/json' });
         // Counters only: how full the upstream admission gate is (see
         // upstream-fetch.js), never which origins or requests.
-        res.end(JSON.stringify({ ...extra, ...status, upstreamPool: upstreamPoolStatus() }, null, 2));
+        res.end(JSON.stringify({ ...extra, ...status, upstreamPool: upstreamPoolStatus(), cacheTtl: cacheTtlStatus() }, null, 2));
+        return;
+      }
+
+      // Read-only snapshot of sessions currently granted a non-default cache TTL.
+      if (req.method === 'GET' && req.url === '/teamclaude/cache-ttl') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(cacheTtlStatus(), null, 2));
         return;
       }
 
