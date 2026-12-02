@@ -21,6 +21,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import { connectThroughProxy, handshakeOverTunnel } from './sx.js';
+import { getEgressFallback, DEFAULT_FALLBACK_HOSTS, FALLBACK_CONNECT_TIMEOUT_MS } from './egress-fallback.js';
 
 /**
  * Parse a proxy URL into the shape connectThroughProxy wants.
@@ -243,12 +244,54 @@ export function getUpstreamProxy() {
 /** Reset the memo. Tests only. */
 export function resetUpstreamProxy() { current = null; }
 
-/** The proxy to use for `hostname`, or null when going direct. */
+/**
+ * The proxy to use for `hostname`, or null when going direct.
+ *
+ * An upstream proxy, when one is in effect, decides alone: it is how this host
+ * reaches the network at all, and a fallback beside it would second-guess an
+ * explicit choice (including a NO_PROXY bypass). Only with none in effect does
+ * the automatic egress fallback get a say — see egress-fallback.js.
+ */
 export function proxyForHost(hostname) {
   const { proxy, noProxy } = getUpstreamProxy();
-  if (!proxy) return null;
-  if (bypassesProxy(hostname, noProxy)) return null;
-  return proxy;
+  if (proxy) return bypassesProxy(hostname, noProxy) ? null : proxy;
+  return getEgressFallback().proxyFor(hostname);
+}
+
+/**
+ * Parse the `fallbackProxy` / `fallbackProxyHosts` config keys.
+ *
+ * Unlike `upstreamProxy`, a bad value does not throw: the fallback is optional
+ * insurance, config is reloaded on every token persist, and a typo in it must
+ * not take the server down. The caller reports `error` and runs without it.
+ *
+ * `error` never contains the configured value: it may carry a password, and
+ * parseProxyUrl's messages quote it. A proxy that addresses this server's own
+ * listener is refused as `upstreamProxy` refuses it (it would loop), and the
+ * same way: off, with one error.
+ *
+ * @returns {{ proxy: any, hosts: string[], error?: string }}
+ */
+export function resolveFallbackProxy(config = {}, env = process.env) {
+  const raw = config?.fallbackProxy;
+  const listed = config?.fallbackProxyHosts;
+  const hosts = Array.isArray(listed) && listed.length && listed.every(h => typeof h === 'string' && h.trim())
+    ? listed.map(h => h.trim().toLowerCase())
+    : DEFAULT_FALLBACK_HOSTS;
+  if (typeof raw !== 'string' || !raw.trim()) return { proxy: null, hosts };
+  let proxy;
+  try {
+    proxy = parseProxyUrl(raw);
+  } catch (err) {
+    // Strip the value (raw and trimmed spellings) from the parser's message
+    // rather than rebuilding the message: what is left still says what is wrong.
+    const scrubbed = [raw, raw.trim()].reduce((m, v) => m.split(v).join('<redacted>'), err.message);
+    return { proxy: null, hosts, error: scrubbed };
+  }
+  if (isSelfProxy(proxy, localListener(config, env))) {
+    return { proxy: null, hosts, error: `${describeProxy({ ...proxy, username: null })} is this server's own listener (it would proxy the server through itself)` };
+  }
+  return { proxy, hosts };
 }
 
 /**
@@ -262,6 +305,12 @@ export function proxyForHost(hostname) {
  */
 export function proxyAgent(proxy, { targetHost, targetPort, tls: useTls = true, tlsOptions = {} }) {
   const agent = new (useTls ? https : http).Agent({ keepAlive: false });
+  // The automatic fallback gets a short connect timeout (a fallback that takes
+  // 30 s to fail is no fallback), and its connect failures feed its health.
+  // The CONNECT phase only: a failure after the tunnel is up is the target's,
+  // not the proxy's.
+  const fallback = getEgressFallback();
+  const isFallback = fallback.isFallbackProxy(proxy);
   agent.createConnection = (_options, cb) => {
     connectThroughProxy({
       proxyHost: proxy.host,
@@ -269,8 +318,20 @@ export function proxyAgent(proxy, { targetHost, targetPort, tls: useTls = true, 
       auth: proxy.username ? `${proxy.username}:${proxy.password ?? ''}` : null,
       targetHost,
       targetPort,
-      label: 'upstream proxy',
+      label: isFallback ? 'fallback proxy' : 'upstream proxy',
+      ...(isFallback ? { timeout: FALLBACK_CONNECT_TIMEOUT_MS } : {}),
     })
+      .catch((err) => {
+        if (isFallback) {
+          fallback.noteProxyConnectFailure();
+          // A marker, not a new code: the original code (ECONNREFUSED, ...)
+          // still has to classify the error for everything else that reads it,
+          // and the caller must be able to tell "the tunnel never came up"
+          // without matching message text.
+          if (err && typeof err === 'object') err.fallbackProxyUnavailable = true;
+        }
+        throw err;
+      })
       .then((sock) => {
         if (!useTls) {
           // connectThroughProxy pauses the socket so a TLS layer sees every

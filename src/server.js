@@ -14,6 +14,8 @@ import { TopLevelFieldFinder, modelGlobMatches } from './model.js';
 import { conversationDigest, pinKeyFor } from './conversation.js';
 import { BodyWriter, truncationNote } from './request-log.js';
 import { upstreamFetch, upstreamPoolStatus } from './upstream-fetch.js';
+import { proxyForHost } from './upstream-proxy.js';
+import { getEgressFallback, isConnectPhaseError, connectErrorCode } from './egress-fallback.js';
 import { applyAuthHeaders, upstreamFor, rewritesBody, defaultHeadersTimeoutFor, providerForPath, providerOf, isSubscriptionAccount, canServeProvider, DEFAULT_PROVIDER, PROVIDERS } from './provider.js';
 import { tunnelTls } from './sx.js';
 import { createEgressGuard } from './egress-guard.js';
@@ -460,7 +462,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         res.writeHead(200, { 'Content-Type': 'application/json' });
         // Counters only: how full the upstream admission gate is (see
         // upstream-fetch.js), never which origins or requests.
-        res.end(JSON.stringify({ ...extra, ...status, upstreamPool: upstreamPoolStatus(), cacheTtl: cacheTtlStatus() }, null, 2));
+        res.end(JSON.stringify({ ...extra, ...status, upstreamPool: upstreamPoolStatus(), egressFallback: getEgressFallback().status(), cacheTtl: cacheTtlStatus() }, null, 2));
         return;
       }
 
@@ -2304,6 +2306,24 @@ export function exhaustedMessage(candidates, model, retryAfter) {
   return `No account can serve this request${scope}: ${relogin}; ${rest}.${when}${aside}`;
 }
 
+/**
+ * The hostname this attempt will dial directly, or null when it goes through an
+ * sx.org tunnel or an upstream/fallback proxy (where a failure to connect is
+ * not evidence about the direct route). Decided at the same moment, and by the
+ * same checks, as upstreamFetch's own routing.
+ */
+function hostFromUrl(url) {
+  try { return new URL(url).hostname; } catch { return null; }
+}
+
+function directDialHost(url, sx, useSx) {
+  if (sx && useSx && sx.isProvisioned()) return null;
+  try {
+    const host = new URL(url).hostname;
+    return proxyForHost(host) ? null : host;
+  } catch { return null; }
+}
+
 export async function forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, useSx) {
   const maxRetries = accountManager.accounts.length;
   // This function is exported, so a caller may hand us a ctx built elsewhere.
@@ -2618,6 +2638,11 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     if (sendBody.length > 0) l.body('REQUEST BODY', sendBody, req.headers['content-type']);
   };
 
+  // The host this attempt dialled DIRECTLY (no sx tunnel, no proxy), set just
+  // before the fetch; null for any attempt that was not direct. Read by the
+  // catch below to decide whether a connect failure may be retried through the
+  // egress fallback.
+  let directHost = null;
   try {
     // Storm control: pace requests onto a freshly-switched account so a failover
     // burst doesn't slam it all at once and cascade (issue #84). The slot is held
@@ -2643,6 +2668,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // The adaptive cache-TTL rule times gaps from here: after any admission wait.
     if (ctx.sessionHeaders) ctx.sessionHeaders.reqStartMs = Date.now();
     try {
+      directHost = directDialHost(upstreamUrl, sx, route);
       upstreamRes = await upstreamFetch(upstreamUrl, {
         method,
         headers,
@@ -3168,6 +3194,52 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         res.end(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'Proxy upstream queue is full; retry shortly.' } }));
       }
       return;
+    }
+
+    // Egress fallback (egress-fallback.js). Before the transient branch below,
+    // which would otherwise close the connection for the client to retry on the
+    // same dead route.
+    //
+    // Whether the state flips is a fact about the route, so it does not depend
+    // on whether THIS request may still be retried: a request that has used up
+    // its retries must not leave the next one to rediscover the outage. Only a
+    // failure while CONNECTING, on an attempt that dialled direct, counts.
+    //
+    // The retry itself is stricter. Nothing reached upstream, so replaying
+    // cannot double-send a prompt. It stays on the SAME account, and pins it
+    // with the one-attempt hop (ctx.hopTo) rather than hoping selection returns
+    // it: the account is fine, the route was not, and a re-walk can pick a
+    // sibling or move the fleet cursor (#286). A pinned request is pinned
+    // already.
+    const egress = getEgressFallback();
+    const retryAt = () => {
+      if (ctx.pinnedIndex == null) ctx.hopTo = account.index;
+      if (clientGone(res)) { ctx.abandoned = true; return false; }
+      return true;
+    };
+    const mayRetry = !res.headersSent && retryCount < maxRetries;
+    if (directHost && egress.covers(directHost) && isConnectPhaseError(err)) {
+      egress.noteConnectFailure(err);
+      if (mayRetry && !ctx.egressFallbackRetried && egress.proxyFor(directHost)) {
+        ctx.egressFallbackRetried = true;
+        console.log(`[TeamClaude] Connect failed direct (${connectErrorCode(err)}) — retrying "${account.name}" via egress fallback`);
+        if (!retryAt()) return;
+        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+      }
+    }
+    // The mirror image: the attempt went through the FALLBACK proxy and the
+    // tunnel never came up (proxyAgent marks that error and takes the proxy out
+    // of rotation for a minute). A dead fallback must not turn a flaky route
+    // into no route, so try direct once; proxyForHost now answers null for it.
+    // Nothing reached upstream here either.
+    if (err?.fallbackProxyUnavailable && mayRetry && !ctx.egressDirectRetried && !directHost) {
+      const host = hostFromUrl(upstreamUrl);
+      if (host && !egress.proxyFor(host)) {
+        ctx.egressDirectRetried = true;
+        console.log(`[TeamClaude] Fallback proxy unavailable (${connectErrorCode(err)}) — retrying "${account.name}" direct`);
+        if (!retryAt()) return;
+        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+      }
     }
 
     // Would failing over dial anywhere else? Only an untried account pointing at
