@@ -9,7 +9,7 @@ import {
   setUpstreamProxy, resolveUpstreamProxy, resetUpstreamProxy, proxyForHost, resolveFallbackProxy,
 } from '../src/upstream-proxy.js';
 import { getEgressFallback, configureEgressFallback, resetEgressFallback, DEFAULT_FALLBACK_HOSTS } from '../src/egress-fallback.js';
-import { upstreamFetch } from '../src/upstream-fetch.js';
+import { upstreamFetch, proxyFetch } from '../src/upstream-fetch.js';
 import { loadConfig } from '../src/config.js';
 
 // Hermetic: no ambient HTTPS_PROXY / NO_PROXY, and a clean fallback singleton.
@@ -185,4 +185,48 @@ test('an explicit upstreamProxy that refuses CONNECT does not touch the fallback
   } finally {
     proxy.close();
   }
+});
+
+// ── Control-plane calls (OAuth refresh/profile/usage) ────────
+
+test('a connect failure on a direct proxyFetch flips the state; the next call is tunneled', async () => {
+  const origin = http.createServer((_req, res) => { res.writeHead(200); res.end('refreshed'); });
+  const originPort = await listen(origin);
+  const targets = [];
+  const fakeProxy = http.createServer((_req, res) => { res.writeHead(405); res.end(); });
+  fakeProxy.on('connect', (req, client) => {
+    targets.push(req.url);
+    const up = net.connect(originPort, '127.0.0.1', () => {
+      client.write('HTTP/1.1 200 OK\r\n\r\n');
+      client.pipe(up); up.pipe(client);
+    });
+    up.on('error', () => client.destroy());
+    client.on('error', () => up.destroy());
+  });
+  const fbPort = await listen(fakeProxy);
+  const dead = net.createServer();
+  const deadPort = await listen(dead);
+  await new Promise(r => dead.close(r));
+  const fb = configureEgressFallback({ proxy: { host: '127.0.0.1', port: fbPort, username: null, password: null }, hosts: ['127.0.0.1'] });
+  try {
+    await assert.rejects(proxyFetch(`http://127.0.0.1:${deadPort}/oauth/token`, { method: 'POST', body: '{}' }));
+    assert.equal(fb.state, 'FALLBACK');
+    fb.stop();
+    const res = await proxyFetch(`http://127.0.0.1:${deadPort}/oauth/token`, { method: 'POST', body: '{}', headersTimeoutMs: 8000 });
+    assert.equal(await res.text(), 'refreshed');
+    assert.equal(targets.length, 1);
+  } finally {
+    fakeProxy.close();
+    origin.close();
+  }
+});
+
+test('a non-connect failure on a direct proxyFetch leaves the state alone', async () => {
+  const origin = http.createServer((req) => req.socket.destroy());
+  const port = await listen(origin);
+  const fb = configureEgressFallback({ proxy: FB, hosts: ['127.0.0.1'] });
+  try {
+    await assert.rejects(proxyFetch(`http://127.0.0.1:${port}/x`, { method: 'POST', body: '{}' }));
+    assert.equal(fb.state, 'DIRECT');
+  } finally { origin.close(); }
 });

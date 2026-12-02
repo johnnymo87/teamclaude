@@ -14,6 +14,7 @@ import https from 'node:https';
 import { ReadableStream } from 'node:stream/web';
 import { tunnelTls } from './sx.js';
 import { proxyForHost, proxyAgent } from './upstream-proxy.js';
+import { getEgressFallback } from './egress-fallback.js';
 import { AdmissionGate, DEFAULT_MAX_QUEUE, DEFAULT_QUEUE_TIMEOUT_MS } from './admission-gate.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
@@ -160,7 +161,16 @@ export function upstreamFetch(url, opts = {}, sx = null, useProxy = false) {
  */
 export function proxyFetch(url, opts = {}) {
   const { headersTimeoutMs, ...rest } = opts;
-  if (!proxyForHost(new URL(url).hostname)) return fetch(url, rest);
+  const hostname = new URL(url).hostname;
+  if (!proxyForHost(hostname)) {
+    // A direct control-plane call is also evidence about the direct route: an
+    // outage only a token refresh sees should still flip the egress fallback,
+    // so the NEXT refresh (and request) goes around it. No retry here — the
+    // callers already have their own.
+    const egress = getEgressFallback();
+    const sent = fetch(url, rest);
+    return egress.covers(hostname) ? sent.catch((err) => { egress.noteConnectFailure(err); throw err; }) : sent;
+  }
   return pooledFetch(url, rest, resolveHeadersTimeout(headersTimeoutMs));
 }
 
