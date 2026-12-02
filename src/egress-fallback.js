@@ -21,6 +21,13 @@
 // rotation for 60 s, and traffic goes direct meanwhile — a dead fallback must
 // not turn a flaky route into no route.
 //
+// Operator contract: `fallbackProxyHosts` must be a subset of the proxy's own
+// allowlist. A CONNECT the proxy refuses (403, or a 502 for a host it will not
+// reach) looks exactly like a dead proxy from here, so one unlisted host would
+// mark the whole proxy down for PROXY_DOWN_MS. We do not try to tell the cases
+// apart: the proxy's refusal says nothing about WHY, and guessing wrong either
+// way costs a route.
+//
 // Routing is decided by proxyForHost() in upstream-proxy.js, which consults
 // this module; an explicit `upstreamProxy` (or HTTPS_PROXY) wins over it.
 //
