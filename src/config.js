@@ -3,7 +3,8 @@ import { openSync, writeSync, closeSync, readFileSync, statSync } from 'node:fs'
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
-import { resolveUpstreamProxy, setUpstreamProxy } from './upstream-proxy.js';
+import { resolveUpstreamProxy, setUpstreamProxy, resolveFallbackProxy } from './upstream-proxy.js';
+import { configureEgressFallback } from './egress-fallback.js';
 import { ensureAccountIds } from './account-id.js';
 
 export function getConfigPath() {
@@ -183,6 +184,7 @@ export async function loadConfig() {
     // ids here, before anything can read one. The next save persists them.
     ensureAccountIds(config.accounts);
     applyUpstreamProxy(config);
+    applyFallbackProxy(config);
     return config;
   } catch (err) {
     if (err.code === 'ENOENT') return null;
@@ -212,6 +214,32 @@ function applyUpstreamProxy(config) {
   }
 }
 
+// The last bad fallbackProxy value reported, so a typo is logged once rather
+// than on every config load (each token persist reloads the file).
+let reportedBadFallback = null;
+
+/**
+ * Publish `fallbackProxy` to the process-wide egress fallback.
+ *
+ * Not fatal, unlike applyUpstreamProxy: the fallback is optional, and this runs
+ * on every config load, including the one after each token persist — a typo in
+ * it must cost the fallback, not the server. Applying an unchanged value keeps
+ * a live episode (configureEgressFallback compares), so a reload mid-outage
+ * does not drop back to DIRECT.
+ */
+function applyFallbackProxy(config) {
+  const { proxy, hosts, error } = resolveFallbackProxy(config);
+  if (error) {
+    if (reportedBadFallback !== error) {
+      reportedBadFallback = error;
+      console.error(`[TeamClaude] Ignoring bad fallbackProxy in ${getConfigPath()}: ${error}`);
+    }
+  } else {
+    reportedBadFallback = null;
+  }
+  configureEgressFallback({ proxy, hosts });
+}
+
 export async function loadOrCreateConfig() {
   let config = await loadConfig();
   if (!config) {
@@ -227,6 +255,7 @@ export async function loadOrCreateConfig() {
     // their own TeamClaude gets a CONNECT back into the proxy and a timeout,
     // on the one run where there is no config to explain it.
     applyUpstreamProxy(config);
+    applyFallbackProxy(config);
   }
   return config;
 }
