@@ -265,20 +265,33 @@ export function proxyForHost(hostname) {
  * insurance, config is reloaded on every token persist, and a typo in it must
  * not take the server down. The caller reports `error` and runs without it.
  *
+ * `error` never contains the configured value: it may carry a password, and
+ * parseProxyUrl's messages quote it. A proxy that addresses this server's own
+ * listener is refused as `upstreamProxy` refuses it (it would loop), and the
+ * same way: off, with one error.
+ *
  * @returns {{ proxy: any, hosts: string[], error?: string }}
  */
-export function resolveFallbackProxy(config = {}) {
+export function resolveFallbackProxy(config = {}, env = process.env) {
   const raw = config?.fallbackProxy;
   const listed = config?.fallbackProxyHosts;
   const hosts = Array.isArray(listed) && listed.length && listed.every(h => typeof h === 'string' && h.trim())
     ? listed.map(h => h.trim().toLowerCase())
     : DEFAULT_FALLBACK_HOSTS;
   if (typeof raw !== 'string' || !raw.trim()) return { proxy: null, hosts };
+  let proxy;
   try {
-    return { proxy: parseProxyUrl(raw), hosts };
+    proxy = parseProxyUrl(raw);
   } catch (err) {
-    return { proxy: null, hosts, error: err.message };
+    // Strip the value (raw and trimmed spellings) from the parser's message
+    // rather than rebuilding the message: what is left still says what is wrong.
+    const scrubbed = [raw, raw.trim()].reduce((m, v) => m.split(v).join('<redacted>'), err.message);
+    return { proxy: null, hosts, error: scrubbed };
   }
+  if (isSelfProxy(proxy, localListener(config, env))) {
+    return { proxy: null, hosts, error: `${describeProxy({ ...proxy, username: null })} is this server's own listener (it would proxy the server through itself)` };
+  }
+  return { proxy, hosts };
 }
 
 /**
@@ -308,7 +321,17 @@ export function proxyAgent(proxy, { targetHost, targetPort, tls: useTls = true, 
       label: isFallback ? 'fallback proxy' : 'upstream proxy',
       ...(isFallback ? { timeout: FALLBACK_CONNECT_TIMEOUT_MS } : {}),
     })
-      .catch((err) => { if (isFallback) fallback.noteProxyConnectFailure(); throw err; })
+      .catch((err) => {
+        if (isFallback) {
+          fallback.noteProxyConnectFailure();
+          // A marker, not a new code: the original code (ECONNREFUSED, ...)
+          // still has to classify the error for everything else that reads it,
+          // and the caller must be able to tell "the tunnel never came up"
+          // without matching message text.
+          if (err && typeof err === 'object') err.fallbackProxyUnavailable = true;
+        }
+        throw err;
+      })
       .then((sock) => {
         if (!useTls) {
           // connectThroughProxy pauses the socket so a TLS layer sees every

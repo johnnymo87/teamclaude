@@ -152,7 +152,9 @@ test('a refused CONNECT to the fallback proxy marks it down (and routing goes di
   fb.noteConnectFailure(connectErr());
   fb.stop();
   try {
-    await assert.rejects(upstreamFetch('http://198.51.100.7:443/x', { method: 'GET', headersTimeoutMs: 8000 }), /refused CONNECT: HTTP\/1\.1 403/);
+    const err = await upstreamFetch('http://198.51.100.7:443/x', { method: 'GET', headersTimeoutMs: 8000 }).then(() => null, e => e);
+    assert.match(err.message, /refused CONNECT: HTTP\/1\.1 403/);
+    assert.equal(err.fallbackProxyUnavailable, true, 'recognisable without matching the message');
     assert.ok(fb.proxyDownUntil > Date.now(), 'marked down');
     assert.equal(proxyForHost('198.51.100.7'), null);
   } finally {
@@ -167,7 +169,8 @@ test('an unreachable fallback proxy marks it down', async () => {
   const fb = configureEgressFallback({ proxy: { host: '127.0.0.1', port, username: null, password: null }, hosts: ['198.51.100.7'] });
   fb.noteConnectFailure(connectErr());
   fb.stop();
-  await assert.rejects(upstreamFetch('http://198.51.100.7:443/x', { method: 'GET', headersTimeoutMs: 8000 }), { code: 'ECONNREFUSED' });
+  await assert.rejects(upstreamFetch('http://198.51.100.7:443/x', { method: 'GET', headersTimeoutMs: 8000 }),
+    { code: 'ECONNREFUSED', fallbackProxyUnavailable: true });   // the original code survives the marking
   assert.ok(fb.proxyDownUntil > Date.now());
 });
 
@@ -180,7 +183,9 @@ test('an explicit upstreamProxy that refuses CONNECT does not touch the fallback
   fb.stop();
   setUpstreamProxy(resolveUpstreamProxy({ upstreamProxy: `127.0.0.1:${proxyPort}` }, {}));
   try {
-    await assert.rejects(upstreamFetch('http://198.51.100.7:443/x', { method: 'GET', headersTimeoutMs: 8000 }), /upstream proxy refused CONNECT/);
+    const err = await upstreamFetch('http://198.51.100.7:443/x', { method: 'GET', headersTimeoutMs: 8000 }).then(() => null, e => e);
+    assert.match(err.message, /upstream proxy refused CONNECT/);
+    assert.equal(err.fallbackProxyUnavailable, undefined, 'only the fallback proxy is marked');
     assert.equal(fb.proxyDownUntil, null);
   } finally {
     proxy.close();
@@ -229,4 +234,38 @@ test('a non-connect failure on a direct proxyFetch leaves the state alone', asyn
     await assert.rejects(proxyFetch(`http://127.0.0.1:${port}/x`, { method: 'POST', body: '{}' }));
     assert.equal(fb.state, 'DIRECT');
   } finally { origin.close(); }
+});
+
+// ── resolveFallbackProxy: self-proxy guard, no secrets in logs ──
+
+test('resolveFallbackProxy: a fallback pointing at our own listener is off with an error', () => {
+  const cfg = { proxy: { port: 3456 }, fallbackProxy: 'http://127.0.0.1:3456' };
+  const r = resolveFallbackProxy(cfg, {});
+  assert.equal(r.proxy, null);
+  assert.match(r.error, /own listener|this server/);
+  // The same host on another port is a different listener.
+  assert.equal(resolveFallbackProxy({ ...cfg, fallbackProxy: '127.0.0.1:8888' }, {}).proxy.port, 8888);
+});
+
+test('resolveFallbackProxy: an error never echoes the configured value (it may carry a password)', () => {
+  for (const bad of ['socks5://bob:hunter2@h:1080', 'https://bob:hunter2@h:1', 'http://bob:hunter2@h:99999', 'http://bob:hunter2@:80']) {
+    const r = resolveFallbackProxy({ fallbackProxy: bad }, {});
+    assert.equal(r.proxy, null, bad);
+    assert.ok(r.error, bad);
+    assert.ok(!r.error.includes('hunter2'), `${bad} -> ${r.error}`);
+    assert.ok(!r.error.includes('bob'), `${bad} -> ${r.error}`);
+  }
+  const self = resolveFallbackProxy({ proxy: { port: 3456 }, fallbackProxy: 'http://bob:hunter2@127.0.0.1:3456' }, {});
+  assert.ok(!JSON.stringify(self).includes('hunter2'));
+});
+
+test('loadConfig never logs the raw bad fallbackProxy value', async () => {
+  const realErr = console.error;
+  const lines = [];
+  console.error = (...a) => lines.push(a.join(' '));
+  try {
+    await withConfig({ accounts: [], upstreamProxy: false, fallbackProxy: 'socks5://bob:hunter2@h:1080' }, async () => { await loadConfig(); });
+  } finally { console.error = realErr; }
+  assert.ok(lines.some(l => /fallbackProxy/.test(l)));
+  assert.ok(!lines.join('\n').includes('hunter2'));
 });

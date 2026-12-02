@@ -2312,6 +2312,10 @@ export function exhaustedMessage(candidates, model, retryAfter) {
  * not evidence about the direct route). Decided at the same moment, and by the
  * same checks, as upstreamFetch's own routing.
  */
+function hostFromUrl(url) {
+  try { return new URL(url).hostname; } catch { return null; }
+}
+
 function directDialHost(url, sx, useSx) {
   if (sx && useSx && sx.isProvisioned()) return null;
   try {
@@ -3192,21 +3196,48 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       return;
     }
 
-    // One retry through the egress fallback (egress-fallback.js). Before the
-    // transient branch below, which would otherwise close the connection for the
-    // client to retry on the same dead route. Only a failure that happened while
-    // CONNECTING, on an attempt that dialled direct, qualifies: nothing reached
-    // upstream, so replaying the request cannot double-send a prompt. The same
-    // account retries (it is not added to ctx.tried): the account is fine, the
-    // route was not.
+    // Egress fallback (egress-fallback.js). Before the transient branch below,
+    // which would otherwise close the connection for the client to retry on the
+    // same dead route.
+    //
+    // Whether the state flips is a fact about the route, so it does not depend
+    // on whether THIS request may still be retried: a request that has used up
+    // its retries must not leave the next one to rediscover the outage. Only a
+    // failure while CONNECTING, on an attempt that dialled direct, counts.
+    //
+    // The retry itself is stricter. Nothing reached upstream, so replaying
+    // cannot double-send a prompt. It stays on the SAME account, and pins it
+    // with the one-attempt hop (ctx.hopTo) rather than hoping selection returns
+    // it: the account is fine, the route was not, and a re-walk can pick a
+    // sibling or move the fleet cursor (#286). A pinned request is pinned
+    // already.
     const egress = getEgressFallback();
-    if (directHost && egress.covers(directHost) && !res.headersSent && !ctx.egressFallbackRetried
-        && retryCount < maxRetries && isConnectPhaseError(err)) {
+    const retryAt = () => {
+      if (ctx.pinnedIndex == null) ctx.hopTo = account.index;
+      if (clientGone(res)) { ctx.abandoned = true; return false; }
+      return true;
+    };
+    const mayRetry = !res.headersSent && retryCount < maxRetries;
+    if (directHost && egress.covers(directHost) && isConnectPhaseError(err)) {
       egress.noteConnectFailure(err);
-      if (egress.proxyFor(directHost)) {
+      if (mayRetry && !ctx.egressFallbackRetried && egress.proxyFor(directHost)) {
         ctx.egressFallbackRetried = true;
         console.log(`[TeamClaude] Connect failed direct (${connectErrorCode(err)}) — retrying "${account.name}" via egress fallback`);
-        if (clientGone(res)) { ctx.abandoned = true; return; }
+        if (!retryAt()) return;
+        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+      }
+    }
+    // The mirror image: the attempt went through the FALLBACK proxy and the
+    // tunnel never came up (proxyAgent marks that error and takes the proxy out
+    // of rotation for a minute). A dead fallback must not turn a flaky route
+    // into no route, so try direct once; proxyForHost now answers null for it.
+    // Nothing reached upstream here either.
+    if (err?.fallbackProxyUnavailable && mayRetry && !ctx.egressDirectRetried && !directHost) {
+      const host = hostFromUrl(upstreamUrl);
+      if (host && !egress.proxyFor(host)) {
+        ctx.egressDirectRetried = true;
+        console.log(`[TeamClaude] Fallback proxy unavailable (${connectErrorCode(err)}) — retrying "${account.name}" direct`);
+        if (!retryAt()) return;
         return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
       }
     }
