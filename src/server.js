@@ -141,6 +141,26 @@ export function isOAuthEntitlementDenied(body) {
   }
 }
 
+/** Parse an Anthropic model-not-found 404 (`not_found_error` with
+ *  `message: "model: <id>"`) and return the missing model ID, or null for any
+ *  other 404 (unknown path, missing file, non-JSON). */
+export function parseModelNotFound(body) {
+  try {
+    const parsed = JSON.parse(Buffer.from(body).toString('utf8'));
+    if (parsed?.error?.type !== 'not_found_error' || typeof parsed?.error?.message !== 'string') {
+      return null;
+    }
+    const m = /^model:\s*(\S+)/i.exec(parsed.error.message.trim());
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isModelNotFound(body) {
+  return parseModelNotFound(body) !== null;
+}
+
 // Error payloads are normally tiny, but an alternate upstream is configurable.
 // Bound the diagnostic read so a hostile chunked 403 cannot make the proxy buffer
 // an arbitrary response merely to decide whether it should quarantine an account.
@@ -489,7 +509,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         // With sessions distributed, a request with no session id is spread
         // across accounts rather than sent to the preview's account, so there
         // is no single answer. Said so, with no id, rather than a wrong one.
-        if (accountManager.distributeSessions) {
+        if (accountManager.distributeSessions && accountManager.distributionMode !== 'sticky') {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ model, unpredictable: 'sessions are distributed across accounts' }));
           return;
@@ -1005,7 +1025,10 @@ const SESSION_ID_SHAPE = /^[A-Za-z0-9._-]{1,128}$/;
  *  account until the switch threshold. The specific header wins when both are
  *  present: `session-id` is generic enough for a proxy in front to set. */
 export function clientSessionId(headers) {
-  const raw = headers['x-claude-code-session-id'] ?? headers['session-id'];
+  const raw = headers['x-claude-code-session-id']
+    ?? headers['session-id']
+    ?? headers['x-session-affinity']
+    ?? headers['x-session-id'];
   return typeof raw === 'string' && SESSION_ID_SHAPE.test(raw) ? raw : null;
 }
 
@@ -2457,6 +2480,24 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       }
       return;
     }
+    // Every provider- and route-eligible account is benched for this model (both
+    // on the first request that discovered the 404s and on repeat requests during
+    // the cooldown). Replay the real upstream 404 instead of a synthetic 429 or
+    // spinning in holdSeconds.
+    if (ctx.pinnedIndex == null && ctx.model && accountManager.allCandidatesLackModel(ctx.model, ctx.provider)) {
+      const savedBody = accountManager.lastModelNotFoundBody(ctx.model);
+      ctx.status = 404;
+      ctx.delivered = true;
+      ctx.account = '(model unavailable)';
+      if (!res.headersSent) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(savedBody ?? JSON.stringify({
+          type: 'error',
+          error: { type: 'not_found_error', message: `model: ${ctx.model}` },
+        }));
+      }
+      return;
+    }
     // A pinned request concerns exactly one account: don't compute a fleet-wide
     // retry-after or sleep on other accounts' windows — return immediately.
     if (ctx.pinnedIndex != null) {
@@ -3089,6 +3130,51 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       console.error(`[TeamClaude] 401 on "${safeLine(account.name, 64)}"; failing over to another account`);
       if (clientGone(res)) { ctx.abandoned = true; return; }
       return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+    }
+
+    // A model-not-found 404 on an unpinned request means THIS account's org/plan
+    // cannot serve the requested model (e.g. a work Enterprise seat before the
+    // org enables a newly released model while personal Max seats already have
+    // it). Remember the (account, missingModel) absence for a cooldown window
+    // and detour to a sibling via pickAlternate + ctx.hopTo so the fleet cursor
+    // (`currentIndex`) stays put for every other model (#286).
+    if (upstreamRes.status === 404 && !res.headersSent && ctx.model && ctx.pinnedIndex == null) {
+      const responseBody = await readErrorBody(upstreamRes.body);
+      const missingModel = responseBody != null ? parseModelNotFound(responseBody) : null;
+      if (missingModel) {
+        const until = accountManager.markModelUnavailable(account.index, missingModel, undefined, responseBody);
+        const alt = accountManager.pickAlternate(
+          new Set([...ctx.tried, ...(ctx.rolledOff || []), account.index]),
+          ctx.model, ctx.advisorModel, ctx.provider,
+        );
+        const cooldown = until ? `; cooldown until ${new Date(until).toISOString()}` : '';
+        if (alt) {
+          ctx.hopTo = alt.index;
+          ctx.tried.add(account.index);
+          console.error(`[TeamClaude] 404 model "${safeLine(missingModel, 64)}" unavailable on "${safeLine(account.name, 64)}"; failing over to "${safeLine(alt.name, 64)}"${cooldown}`);
+          if (clientGone(res)) { ctx.abandoned = true; return; }
+          return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+        }
+        console.error(`[TeamClaude] 404 model "${safeLine(missingModel, 64)}" unavailable on "${safeLine(account.name, 64)}" and no alternate account available${cooldown}`);
+      }
+      // No eligible alternate (or non-model 404): body is already consumed, so
+      // log and relay the 404 directly to the client.
+      logRequestHead();
+      getLog()?.write(`\n\n=== RESPONSE 404 ===\n${formatHeaders(upstreamRes.headers)}`);
+      if (responseBody) getLog()?.write(`\n\n${responseBody.toString('utf8')}`);
+      ctx.status = 404;
+      ctx.delivered = true;
+      const responseHeaders = {};
+      for (const [key, value] of upstreamRes.headers.entries()) {
+        if (CONNECTION_SPECIFIC_HEADERS.has(key)) continue;
+        if (key === 'content-encoding' || key === 'content-length') continue;
+        responseHeaders[key] = value;
+      }
+      delete responseHeaders[SERVED_ACCOUNT_HEADER];
+      if (typeof account.id === 'string' && account.id !== '') responseHeaders[SERVED_ACCOUNT_HEADER] = account.id;
+      res.writeHead(404, responseHeaders);
+      res.end(responseBody ?? JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: 'Not found' } }));
+      return;
     }
 
     // Log the request head (once) followed by the response headers, streaming
