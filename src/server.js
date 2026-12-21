@@ -141,6 +141,20 @@ export function isOAuthEntitlementDenied(body) {
   }
 }
 
+/** Classify an Anthropic 404 indicating this account cannot serve the requested
+ *  model (e.g. an Enterprise org that has not enabled a newly released model).
+ *  Generic 404s (unknown path, missing file) must NOT match. */
+export function isModelNotFound(body) {
+  try {
+    const parsed = JSON.parse(Buffer.from(body).toString('utf8'));
+    return parsed?.error?.type === 'not_found_error'
+      && typeof parsed?.error?.message === 'string'
+      && /^model:\s*\S/i.test(parsed.error.message.trim());
+  } catch {
+    return false;
+  }
+}
+
 // Error payloads are normally tiny, but an alternate upstream is configurable.
 // Bound the diagnostic read so a hostile chunked 403 cannot make the proxy buffer
 // an arbitrary response merely to decide whether it should quarantine an account.
@@ -489,7 +503,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         // With sessions distributed, a request with no session id is spread
         // across accounts rather than sent to the preview's account, so there
         // is no single answer. Said so, with no id, rather than a wrong one.
-        if (accountManager.distributeSessions) {
+        if (accountManager.distributeSessions && accountManager.distributionMode !== 'sticky') {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ model, unpredictable: 'sessions are distributed across accounts' }));
           return;
@@ -1005,7 +1019,10 @@ const SESSION_ID_SHAPE = /^[A-Za-z0-9._-]{1,128}$/;
  *  account until the switch threshold. The specific header wins when both are
  *  present: `session-id` is generic enough for a proxy in front to set. */
 export function clientSessionId(headers) {
-  const raw = headers['x-claude-code-session-id'] ?? headers['session-id'];
+  const raw = headers['x-claude-code-session-id']
+    ?? headers['session-id']
+    ?? headers['x-session-affinity']
+    ?? headers['x-session-id'];
   return typeof raw === 'string' && SESSION_ID_SHAPE.test(raw) ? raw : null;
 }
 
@@ -2457,6 +2474,38 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       }
       return;
     }
+    // Every eligible account returned model-not-found 404 (and no untried
+    // account is merely waiting on quota/throttle recovery): replay the real
+    // upstream 404 so the client sees `not_found_error` instead of a synthetic 429.
+    if (ctx.lastModelNotFound) {
+      const quotaReasons = new Set(['throttled', 'quota', 'upstream-rejected', 'capped', 'spend-capped', 'spend-unknown']);
+      const anyQuotaWaitable = accountManager.accounts.some(a => {
+        if (ctx.tried.has(a.index)) return false;
+        const r = accountManager.unavailableReason(a, ctx.model);
+        return r === null || quotaReasons.has(r);
+      });
+      if (!anyQuotaWaitable) {
+        const last = ctx.lastModelNotFound;
+        const responseHeaders = {};
+        for (const [key, value] of last.headers.entries()) {
+          if (CONNECTION_SPECIFIC_HEADERS.has(key)) continue;
+          if (key === 'content-encoding' || key === 'content-length') continue;
+          responseHeaders[key] = value;
+        }
+        delete responseHeaders[SERVED_ACCOUNT_HEADER];
+        if (typeof last.accountId === 'string' && last.accountId !== '') {
+          responseHeaders[SERVED_ACCOUNT_HEADER] = last.accountId;
+        }
+        ctx.status = 404;
+        ctx.delivered = true;
+        ctx.account = `(${[...(ctx.modelNotFound || [])].join(', ')} 404)`;
+        if (!res.headersSent) {
+          res.writeHead(404, responseHeaders);
+          res.end(last.body);
+        }
+        return;
+      }
+    }
     // A pinned request concerns exactly one account: don't compute a fleet-wide
     // retry-after or sleep on other accounts' windows — return immediately.
     if (ctx.pinnedIndex != null) {
@@ -3089,6 +3138,48 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       console.error(`[TeamClaude] 401 on "${safeLine(account.name, 64)}"; failing over to another account`);
       if (clientGone(res)) { ctx.abandoned = true; return; }
       return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+    }
+
+    // A model-not-found 404 on an unpinned request means THIS account's org/plan
+    // cannot serve the requested model (e.g. a work Enterprise seat before the
+    // org enables a newly released model while personal Max seats already have
+    // it). Remember the (account, model) absence for a cooldown window and fail
+    // over to a sibling; if no sibling can serve it, the no-account branch
+    // replays the upstream 404.
+    if (upstreamRes.status === 404 && !res.headersSent && ctx.model && ctx.pinnedIndex == null) {
+      const responseBody = await readErrorBody(upstreamRes.body);
+      if (responseBody != null && isModelNotFound(responseBody)) {
+        const until = accountManager.markModelUnavailable(account.index, ctx.model);
+        (ctx.modelNotFound ??= new Set()).add(account.name);
+        ctx.lastModelNotFound = {
+          status: 404,
+          headers: upstreamRes.headers,
+          body: responseBody,
+          accountId: account.id,
+        };
+        ctx.tried.add(account.index);
+        const cooldown = until ? `; cooldown until ${new Date(until).toISOString()}` : '';
+        console.error(`[TeamClaude] 404 model "${safeLine(ctx.model, 64)}" unavailable on "${safeLine(account.name, 64)}"; failing over to another account${cooldown}`);
+        if (clientGone(res)) { ctx.abandoned = true; return; }
+        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+      }
+      // Non-model 404 (or body exceeded readErrorBody bound): body is already
+      // consumed, so relay the 404 directly to the client.
+      logRequestHead();
+      getLog()?.write(`\n\n=== RESPONSE 404 ===\n${formatHeaders(upstreamRes.headers)}`);
+      ctx.status = 404;
+      ctx.delivered = true;
+      const responseHeaders = {};
+      for (const [key, value] of upstreamRes.headers.entries()) {
+        if (CONNECTION_SPECIFIC_HEADERS.has(key)) continue;
+        if (key === 'content-encoding' || key === 'content-length') continue;
+        responseHeaders[key] = value;
+      }
+      delete responseHeaders[SERVED_ACCOUNT_HEADER];
+      if (typeof account.id === 'string' && account.id !== '') responseHeaders[SERVED_ACCOUNT_HEADER] = account.id;
+      res.writeHead(404, responseHeaders);
+      res.end(responseBody ?? JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: 'Not found' } }));
+      return;
     }
 
     // Log the request head (once) followed by the response headers, streaming

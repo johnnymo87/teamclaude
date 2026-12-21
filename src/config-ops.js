@@ -44,6 +44,10 @@ export const DISTRIBUTE_MODES = {
     value: 'adaptive',
     said: 'Session distribution adaptive — new sessions concentrate on the account with the least remaining weekly credit, tapering off as it nears the switch threshold and backing off when it is busy.',
   },
+  sticky: {
+    value: 'sticky',
+    said: 'Session affinity sticky — existing sessions stay pinned to their account for prompt-cache and account-bound thinking reuse; new sessions follow normal quota/balanced routing.',
+  },
 };
 
 const BAD_PERCENT = 'A threshold is a percentage from 1 to 100.';

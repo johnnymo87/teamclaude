@@ -40,10 +40,11 @@ export function distributionMode(setting) {
   if (typeof setting === 'string') {
     const value = setting.trim().toLowerCase();
     if (value === 'adaptive') return 'adaptive';
+    if (value === 'sticky') return 'sticky';
     if (['off', 'false', 'no', '0'].includes(value)) return 'off';
     if (!EVEN_SPELLINGS.includes(value) && !warnedDistributeValues.has(value)) {
       warnedDistributeValues.add(value);
-      console.warn(`[TeamClaude] distributeSessions: unrecognised value ${JSON.stringify(setting)}, distributing evenly (valid: true, false, "adaptive")`);
+      console.warn(`[TeamClaude] distributeSessions: unrecognised value ${JSON.stringify(setting)}, distributing evenly (valid: true, false, "adaptive", "sticky")`);
     }
     return 'even';
   }
@@ -66,6 +67,12 @@ const FORCED_REFRESH_FLOOR_MS = 10_000;
 // members to serve, then re-admit it so an administrator's policy change is
 // discovered without a restart.
 const ENTITLEMENT_DENIAL_COOLDOWN_SECONDS = 5 * 60;
+// A model-not-found 404 (e.g. an Enterprise org that has not yet enabled a new
+// model release) is account-scoped and persistent for minutes to days, not a
+// transient glitch. Remember per (account, model) so subsequent turns skip
+// straight to a sibling, and re-admit after the cooldown so org enablement is
+// picked up without a restart.
+export const MODEL_UNAVAILABLE_COOLDOWN_SECONDS = 30 * 60;
 
 // Codex model-scoped weekly buckets are keyed by slugs taken from response
 // header NAMES, so the table needs a ceiling an upstream cannot talk past.
@@ -340,6 +347,11 @@ function makeAccount(acct, index) {
     // valid. This cross-request cooldown is intentionally ephemeral: unlike
     // quota, it is a live routing observation and is re-learned after restart.
     entitlementDeniedUntil: null,
+    // Per-model 404 cooldowns (`model -> expiryMs`): models this account cannot
+    // currently serve (e.g. Enterprise org hasn't enabled a newly released model).
+    // Ephemeral and re-learned after restart or config reload.
+    /** @type {Map<string, number>} */
+    unavailableModels: new Map(),
     // Storm control (see admit/release): in-flight upstream requests and the
     // time this account last became the current one (starts a ramp window).
     inFlight: 0,
@@ -895,6 +907,40 @@ export class AccountManager {
     return this._entitlementDenied(this.accounts[index], now);
   }
 
+  /** Record that `account` returned a model-not-found 404 for `model`, keeping
+   * it out of automatic rotation for THAT model only until the cooldown ends.
+   * Extend an existing cooldown, never shorten it. Returns the expiry timestamp,
+   * or null when the account/model is invalid or the cooldown is disabled. */
+  markModelUnavailable(index, model, seconds = MODEL_UNAVAILABLE_COOLDOWN_SECONDS) {
+    const account = this.accounts[index];
+    if (!account || typeof model !== 'string' || !model) return null;
+    const duration = Number(seconds);
+    if (!Number.isFinite(duration) || duration <= 0) return null;
+    if (!account.unavailableModels) account.unavailableModels = new Map();
+    const until = Date.now() + duration * 1000;
+    const prev = account.unavailableModels.get(model) || 0;
+    const next = Math.max(prev, until);
+    account.unavailableModels.set(model, next);
+    return next;
+  }
+
+  /** True while `account` is in a model-unavailable cooldown for `model`.
+   * Expiry is consumed lazily so selection immediately re-admits it without a timer. */
+  _modelUnavailable(account, model, now = Date.now()) {
+    if (!account?.unavailableModels || !model) return false;
+    const until = account.unavailableModels.get(model);
+    if (!until) return false;
+    if (now < until) return true;
+    account.unavailableModels.delete(model);
+    console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" model "${safeLine(model, 64)}" cooldown expired, re-admitting`);
+    return false;
+  }
+
+  /** Public form for tests and diagnostics. */
+  isModelUnavailable(index, model, now = Date.now()) {
+    return this._modelUnavailable(this.accounts[index], model, now);
+  }
+
   /**
    * Get the best available account, rotating if the current one is near quota.
    * Returns null if all accounts are exhausted.
@@ -1051,7 +1097,14 @@ export class AccountManager {
     // route pin (which must still win). Falls through to the normal walk if
     // nothing eligible is found (e.g. the whole tier is exhausted).
     if (sessionId && !this._pinnedAccountForModel(model, advisorModel)) {
-      if (this.distributeSessions) {
+      if (this.distributionMode === 'sticky') {
+        // Sticky-only affinity: keep an already-started conversation on the
+        // account that produced its prompt cache and account-bound thinking
+        // blocks (e.g. Opus 5.6), while new conversations fall through to the
+        // normal quota/balanced/finalWindow/usageSeatFirst walk below.
+        const acc = this._selectStickySession(sessionId, exclude, model, advisorModel);
+        if (acc) return acc;
+      } else if (this.distributeSessions) {
         const acc = this._selectForSession(sessionId, exclude, model, advisorModel);
         if (acc) return acc;
       } else if (this._isDrainingSession(sessionId)) {
@@ -1064,7 +1117,7 @@ export class AccountManager {
     }
     // An untagged request has no session to pin, so the walk below rests every
     // one of them on the current account. Spread them too, on their own cursor.
-    if (!sessionId && this.distributeSessions && !this._pinnedAccountForModel(model, advisorModel)) {
+    if (!sessionId && this.distributeSessions && this.distributionMode !== 'sticky' && !this._pinnedAccountForModel(model, advisorModel)) {
       const acc = this._selectUntagged(exclude, model, advisorModel);
       if (acc) return acc;
     }
@@ -1297,6 +1350,32 @@ export class AccountManager {
     // No pin was usable, so this is a placement. Placing is aiming: it takes no
     // reading, and the next request to find the pin here takes it.
     return this._pickLeastLoaded(exclude, model, advisorModel);
+  }
+
+  /** Sticky-only session affinity (`distributeSessions: "sticky"`): honor an
+   * existing conversation's pin while that account can still serve the request
+   * and is not preempted by a strictly higher priority tier. Unlike `even` /
+   * `adaptive`, does NOT margin-preempt or rollover-preempt live pins (so
+   * account-bound thinking blocks and prompt caches stay intact) and returns
+   * null for new conversations so they follow `_select()`. */
+  _selectStickySession(sessionId, exclude, model, advisorModel) {
+    const bucket = this._weeklyBucketFor(model);
+    const pinIdx = this.sessionTracker.pinnedAccount(sessionId, bucket);
+    const candidates = [];
+    if (pinIdx != null) candidates.push(pinIdx);
+    for (const idx of this.sessionTracker.pinnedAccounts(sessionId)) {
+      if (!candidates.includes(idx)) candidates.push(idx);
+    }
+    for (const idx of candidates) {
+      const pinned = this.accounts[idx];
+      if (!pinned) continue;
+      if (!this._isAvailable(pinned, model, advisorModel) || exclude?.has(idx)) continue;
+      const betterExists = this.accounts.some(a =>
+        this._isAvailable(a, model, advisorModel) && !exclude?.has(a.index) && (a.priority || 0) < (pinned.priority || 0));
+      if (betterExists) continue;
+      return pinned;
+    }
+    return null;
   }
 
   /** Where a new session goes, per the configured distribution mode. Adaptive
@@ -2040,6 +2119,7 @@ export class AccountManager {
       // Same for routing/ownership: a probe for a routed or owned model must not
       // land on an ineligible account (it would just reject the unknown model id).
       if (model && !this._routeAllows(account, model)) continue;
+      if (model && this._modelUnavailable(account, model)) continue;
       const priority = account.priority || 0;
       const usage = this._maxUtilization(account, model);
       if (priority < bestPriority ||
@@ -2138,6 +2218,7 @@ export class AccountManager {
     // restricts an owned model to its owners. Either way an account not eligible
     // for this model is skipped so the request never lands somewhere it can't run.
     if (model && !this._routeAllows(account, model)) return 'route';
+    if (model && this._modelUnavailable(account, model)) return 'model-unavailable';
 
     // An advisor request additionally needs the account to serve the ADVISOR's
     // model: its family bucket must have headroom (the shared buckets were
@@ -2147,6 +2228,7 @@ export class AccountManager {
       if (this._familyCapExceeded(account, advisorModel)) return 'advisor-capped';
       if (this._modelWeeklyExhausted(account, advisorModel)) return 'advisor-quota';
       if (!this._routeAllows(account, advisorModel)) return 'advisor-route';
+      if (this._modelUnavailable(account, advisorModel)) return 'advisor-model-unavailable';
     }
 
     return null;
@@ -5039,6 +5121,11 @@ export class AccountManager {
         entitlementDeniedUntil: a.entitlementDeniedUntil && a.entitlementDeniedUntil > now
           ? new Date(a.entitlementDeniedUntil).toISOString()
           : null,
+        unavailableModels: a.unavailableModels
+          ? [...a.unavailableModels.entries()]
+            .filter(([, until]) => until > now)
+            .map(([m]) => m)
+          : [],
       })),
     };
   }
