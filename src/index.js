@@ -86,7 +86,7 @@ const THRESHOLD_USAGE = [
   'server immediately.',
 ].join('\n');
 
-const DISTRIBUTE_USAGE = 'Usage: teamclaude distribute <on|off|adaptive>';
+const DISTRIBUTE_USAGE = 'Usage: teamclaude distribute <on|off|adaptive|sticky>';
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -1834,11 +1834,12 @@ async function distributeCommand() {
 
   if (arg === undefined) {
     console.log(`Session distribution: ${current}`);
-    console.log('Set with: teamclaude distribute <on|off|adaptive>');
+    console.log('Set with: teamclaude distribute <on|off|adaptive|sticky>');
     console.log('On: each session stays on its account for cache reuse, and new sessions spread');
     console.log('across equal-priority accounts by load. Off: quota-driven rotation only.');
     console.log('Adaptive: spread by remaining weekly credit and load rather than evenly, so the');
     console.log('most-spent account is finished off first without being run into its threshold.');
+    console.log('Sticky: keep existing sessions on their account; new sessions follow normal routing.');
     return;
   }
 
@@ -1846,6 +1847,7 @@ async function distributeCommand() {
   if (['on', 'true', 'yes', '1'].includes(arg)) next = 'even';
   else if (['off', 'false', 'no', '0'].includes(arg)) next = 'off';
   else if (arg === 'adaptive') next = 'adaptive';
+  else if (arg === 'sticky') next = 'sticky';
   if (!next) {
     console.error(DISTRIBUTE_USAGE);
     process.exit(1);

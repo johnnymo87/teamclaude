@@ -512,6 +512,12 @@ export class AccountManager {
       held_imputed: 0,
     };
 
+    // Last upstream 404 response body observed per model (`model -> Buffer`),
+    // replayed when every eligible account is in model-unavailable cooldown so
+    // repeat requests still see the real 404 instead of a synthetic quota 429.
+    /** @type {Map<string, Buffer>} */
+    this._lastModelNotFoundBody = new Map();
+
     // Sessions still being drained after distribution was turned off (see
     // setDistributeSessions). null = not draining; a Set of session ids otherwise.
     this._drainingSessions = null;
@@ -911,7 +917,7 @@ export class AccountManager {
    * it out of automatic rotation for THAT model only until the cooldown ends.
    * Extend an existing cooldown, never shorten it. Returns the expiry timestamp,
    * or null when the account/model is invalid or the cooldown is disabled. */
-  markModelUnavailable(index, model, seconds = MODEL_UNAVAILABLE_COOLDOWN_SECONDS) {
+  markModelUnavailable(index, model, seconds = MODEL_UNAVAILABLE_COOLDOWN_SECONDS, responseBody = null) {
     const account = this.accounts[index];
     if (!account || typeof model !== 'string' || !model) return null;
     const duration = Number(seconds);
@@ -921,6 +927,9 @@ export class AccountManager {
     const prev = account.unavailableModels.get(model) || 0;
     const next = Math.max(prev, until);
     account.unavailableModels.set(model, next);
+    if (responseBody != null) {
+      this._lastModelNotFoundBody.set(model, Buffer.isBuffer(responseBody) ? responseBody : Buffer.from(responseBody));
+    }
     return next;
   }
 
@@ -939,6 +948,21 @@ export class AccountManager {
   /** Public form for tests and diagnostics. */
   isModelUnavailable(index, model, now = Date.now()) {
     return this._modelUnavailable(this.accounts[index], model, now);
+  }
+
+  /** True when every non-disabled, provider- and route-eligible account for
+   * `model` is currently in a model-unavailable cooldown (so waiting on quota
+   * resets would never serve the request). */
+  allCandidatesLackModel(model, provider = DEFAULT_PROVIDER, now = Date.now()) {
+    if (!model) return false;
+    const eligible = this.accounts.filter(a =>
+      !a.disabled && canServeProvider(a, provider) && this._routeAllows(a, model));
+    return eligible.length > 0 && eligible.every(a => this._modelUnavailable(a, model, now));
+  }
+
+  /** Last upstream 404 body captured for `model`, or null. */
+  lastModelNotFoundBody(model) {
+    return model ? (this._lastModelNotFoundBody.get(model) ?? null) : null;
   }
 
   /**

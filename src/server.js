@@ -141,18 +141,24 @@ export function isOAuthEntitlementDenied(body) {
   }
 }
 
-/** Classify an Anthropic 404 indicating this account cannot serve the requested
- *  model (e.g. an Enterprise org that has not enabled a newly released model).
- *  Generic 404s (unknown path, missing file) must NOT match. */
-export function isModelNotFound(body) {
+/** Parse an Anthropic model-not-found 404 (`not_found_error` with
+ *  `message: "model: <id>"`) and return the missing model ID, or null for any
+ *  other 404 (unknown path, missing file, non-JSON). */
+export function parseModelNotFound(body) {
   try {
     const parsed = JSON.parse(Buffer.from(body).toString('utf8'));
-    return parsed?.error?.type === 'not_found_error'
-      && typeof parsed?.error?.message === 'string'
-      && /^model:\s*\S/i.test(parsed.error.message.trim());
+    if (parsed?.error?.type !== 'not_found_error' || typeof parsed?.error?.message !== 'string') {
+      return null;
+    }
+    const m = /^model:\s*(\S+)/i.exec(parsed.error.message.trim());
+    return m ? m[1] : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function isModelNotFound(body) {
+  return parseModelNotFound(body) !== null;
 }
 
 // Error payloads are normally tiny, but an alternate upstream is configurable.
@@ -2474,37 +2480,23 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       }
       return;
     }
-    // Every eligible account returned model-not-found 404 (and no untried
-    // account is merely waiting on quota/throttle recovery): replay the real
-    // upstream 404 so the client sees `not_found_error` instead of a synthetic 429.
-    if (ctx.lastModelNotFound) {
-      const quotaReasons = new Set(['throttled', 'quota', 'upstream-rejected', 'capped', 'spend-capped', 'spend-unknown']);
-      const anyQuotaWaitable = accountManager.accounts.some(a => {
-        if (ctx.tried.has(a.index)) return false;
-        const r = accountManager.unavailableReason(a, ctx.model);
-        return r === null || quotaReasons.has(r);
-      });
-      if (!anyQuotaWaitable) {
-        const last = ctx.lastModelNotFound;
-        const responseHeaders = {};
-        for (const [key, value] of last.headers.entries()) {
-          if (CONNECTION_SPECIFIC_HEADERS.has(key)) continue;
-          if (key === 'content-encoding' || key === 'content-length') continue;
-          responseHeaders[key] = value;
-        }
-        delete responseHeaders[SERVED_ACCOUNT_HEADER];
-        if (typeof last.accountId === 'string' && last.accountId !== '') {
-          responseHeaders[SERVED_ACCOUNT_HEADER] = last.accountId;
-        }
-        ctx.status = 404;
-        ctx.delivered = true;
-        ctx.account = `(${[...(ctx.modelNotFound || [])].join(', ')} 404)`;
-        if (!res.headersSent) {
-          res.writeHead(404, responseHeaders);
-          res.end(last.body);
-        }
-        return;
+    // Every provider- and route-eligible account is benched for this model (both
+    // on the first request that discovered the 404s and on repeat requests during
+    // the cooldown). Replay the real upstream 404 instead of a synthetic 429 or
+    // spinning in holdSeconds.
+    if (ctx.pinnedIndex == null && ctx.model && accountManager.allCandidatesLackModel(ctx.model, ctx.provider)) {
+      const savedBody = accountManager.lastModelNotFoundBody(ctx.model);
+      ctx.status = 404;
+      ctx.delivered = true;
+      ctx.account = '(model unavailable)';
+      if (!res.headersSent) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(savedBody ?? JSON.stringify({
+          type: 'error',
+          error: { type: 'not_found_error', message: `model: ${ctx.model}` },
+        }));
       }
+      return;
     }
     // A pinned request concerns exactly one account: don't compute a fleet-wide
     // retry-after or sleep on other accounts' windows — return immediately.
@@ -3143,30 +3135,33 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // A model-not-found 404 on an unpinned request means THIS account's org/plan
     // cannot serve the requested model (e.g. a work Enterprise seat before the
     // org enables a newly released model while personal Max seats already have
-    // it). Remember the (account, model) absence for a cooldown window and fail
-    // over to a sibling; if no sibling can serve it, the no-account branch
-    // replays the upstream 404.
+    // it). Remember the (account, missingModel) absence for a cooldown window
+    // and detour to a sibling via pickAlternate + ctx.hopTo so the fleet cursor
+    // (`currentIndex`) stays put for every other model (#286).
     if (upstreamRes.status === 404 && !res.headersSent && ctx.model && ctx.pinnedIndex == null) {
       const responseBody = await readErrorBody(upstreamRes.body);
-      if (responseBody != null && isModelNotFound(responseBody)) {
-        const until = accountManager.markModelUnavailable(account.index, ctx.model);
-        (ctx.modelNotFound ??= new Set()).add(account.name);
-        ctx.lastModelNotFound = {
-          status: 404,
-          headers: upstreamRes.headers,
-          body: responseBody,
-          accountId: account.id,
-        };
-        ctx.tried.add(account.index);
+      const missingModel = responseBody != null ? parseModelNotFound(responseBody) : null;
+      if (missingModel) {
+        const until = accountManager.markModelUnavailable(account.index, missingModel, undefined, responseBody);
+        const alt = accountManager.pickAlternate(
+          new Set([...ctx.tried, ...(ctx.rolledOff || []), account.index]),
+          ctx.model, ctx.advisorModel, ctx.provider,
+        );
         const cooldown = until ? `; cooldown until ${new Date(until).toISOString()}` : '';
-        console.error(`[TeamClaude] 404 model "${safeLine(ctx.model, 64)}" unavailable on "${safeLine(account.name, 64)}"; failing over to another account${cooldown}`);
-        if (clientGone(res)) { ctx.abandoned = true; return; }
-        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+        if (alt) {
+          ctx.hopTo = alt.index;
+          ctx.tried.add(account.index);
+          console.error(`[TeamClaude] 404 model "${safeLine(missingModel, 64)}" unavailable on "${safeLine(account.name, 64)}"; failing over to "${safeLine(alt.name, 64)}"${cooldown}`);
+          if (clientGone(res)) { ctx.abandoned = true; return; }
+          return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+        }
+        console.error(`[TeamClaude] 404 model "${safeLine(missingModel, 64)}" unavailable on "${safeLine(account.name, 64)}" and no alternate account available${cooldown}`);
       }
-      // Non-model 404 (or body exceeded readErrorBody bound): body is already
-      // consumed, so relay the 404 directly to the client.
+      // No eligible alternate (or non-model 404): body is already consumed, so
+      // log and relay the 404 directly to the client.
       logRequestHead();
       getLog()?.write(`\n\n=== RESPONSE 404 ===\n${formatHeaders(upstreamRes.headers)}`);
+      if (responseBody) getLog()?.write(`\n\n${responseBody.toString('utf8')}`);
       ctx.status = 404;
       ctx.delivered = true;
       const responseHeaders = {};

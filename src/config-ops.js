@@ -206,7 +206,7 @@ export function setBucketThresholds(config, pairs) {
  */
 export function setDistribution(config, mode) {
   if (typeof mode !== 'string' || !Object.hasOwn(DISTRIBUTE_MODES, mode)) {
-    throw new ConfigOpError('Session distribution is off, even or adaptive.');
+    throw new ConfigOpError('Session distribution is off, even, adaptive or sticky.');
   }
   // Compared as modes, not stored values: a hand-written `"on"` already means
   // even, and rewriting it would be a read-modify-write for nothing.

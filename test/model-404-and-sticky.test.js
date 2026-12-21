@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager, distributionMode } from '../src/account-manager.js';
-import { createProxyServer, isModelNotFound, clientSessionId } from '../src/server.js';
+import { createProxyServer, isModelNotFound, parseModelNotFound, clientSessionId } from '../src/server.js';
 
 function makeAccount(name, overrides = {}) {
   return {
@@ -158,13 +158,14 @@ test('server: model 404 fails over, remembers per account, replays 404 when all 
   });
 
   const am = new AccountManager(
-    [makeAccount('work'), makeAccount('max1')],
+    [makeAccount('work'), makeAccount('max1'), makeAccount('codex1', { provider: 'codex' })],
     0.98,
     { distributeSessions: 'sticky' },
   );
   const proxy = createProxyServer(am, {
     proxy: { apiKey: 'test-key' },
     upstream: upstream.url,
+    holdSeconds: 5,
   });
   await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
   const addr = proxy.address();
@@ -186,6 +187,19 @@ test('server: model 404 fails over, remembers per account, replays 404 when all 
     assert.equal(calls.length, 2);
     assert.equal(calls[0].auth, 'Bearer tok-work');
     assert.equal(calls[1].auth, 'Bearer tok-max1');
+    // Cursor must NOT have moved off `work` for other models (#286).
+    assert.equal(am.currentIndex, 0);
+
+    // 1b. Another model (claude-opus-5-5) still lands on `work` without moving.
+    calls.length = 0;
+    const rOther = await fetch(`${proxyUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { 'x-api-key': 'test-key', 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'other' }] }),
+    });
+    assert.equal(rOther.status, 200);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].auth, 'Bearer tok-work');
 
     // 2. Second opus-5-6 request skips work completely (remembered!).
     calls.length = 0;
@@ -221,7 +235,9 @@ test('server: model 404 fails over, remembers per account, replays 404 when all 
     assert.equal(am.isModelUnavailable(0, 'trigger-generic-404'), false);
     assert.equal(am.isModelUnavailable(1, 'trigger-generic-404'), false);
 
-    // 5. Model missing on ALL accounts replays upstream 404 (not 429/502).
+    // 5. Model missing on ALL Anthropic accounts (with a Codex account in the
+    //    fleet and holdSeconds > 0) replays upstream 404 immediately on BOTH
+    //    the first request AND a repeat request during cooldown (never 429).
     calls.length = 0;
     const rAll = await fetch(`${proxyUrl}/v1/messages`, {
       method: 'POST',
@@ -232,6 +248,26 @@ test('server: model 404 fails over, remembers per account, replays 404 when all 
     const bodyAll = await rAll.json();
     assert.equal(bodyAll.error?.type, 'not_found_error');
     assert.equal(calls.length, 2);
+
+    calls.length = 0;
+    const rAllRepeat = await fetch(`${proxyUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { 'x-api-key': 'test-key', 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'claude-nonexistent', messages: [{ role: 'user', content: 'x2' }] }),
+    });
+    assert.equal(rAllRepeat.status, 404);
+    const bodyAllRepeat = await rAllRepeat.json();
+    assert.equal(bodyAllRepeat.error?.type, 'not_found_error');
+    assert.equal(calls.length, 0, 'repeat during cooldown fails fast with 404 without hitting upstream or holding');
+
+    // 5b. parseModelNotFound extracts the named model (so advisor 404s bench the advisor, not executor).
+    assert.equal(
+      parseModelNotFound(Buffer.from(JSON.stringify({
+        type: 'error',
+        error: { type: 'not_found_error', message: 'model: claude-advisor-9' },
+      }))),
+      'claude-advisor-9',
+    );
 
     // 6. /teamclaude/route-target still returns predictable id in sticky mode.
     const rRt = await fetch(`${proxyUrl}/teamclaude/route-target?model=claude-opus-5-6`);
